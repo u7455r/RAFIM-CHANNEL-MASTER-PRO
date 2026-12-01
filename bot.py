@@ -935,8 +935,25 @@ def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND,text_handler))
     app.add_error_handler(error_handler)
     restore_scheduled_jobs(app)
-    log.info("RAFIM CHANNEL MASTER PRO starting...")
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    log.info("RAFIM CHANNEL MASTER PRO starting on Python %s", __import__("sys").version.split()[0])
+
+    # Python 3.14 no longer creates a default event loop automatically.
+    # Create and register one explicitly before PTB 21.x run_polling().
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+
+    try:
+        app.run_polling(
+            allowed_updates=Update.ALL_TYPES,
+            close_loop=True
+        )
+    finally:
+        # Ensure no stale loop remains if Render restarts the process.
+        try:
+            if not loop.is_closed():
+                loop.close()
+        finally:
+            asyncio.set_event_loop(None)
 
 if __name__=="__main__":
     main()
