@@ -58,6 +58,7 @@ def init_db():
         CREATE TABLE IF NOT EXISTS users(user_id INTEGER PRIMARY KEY,username TEXT,first_name TEXT,joined_at TEXT);
         CREATE TABLE IF NOT EXISTS admins(user_id INTEGER PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS channels(chat_id INTEGER PRIMARY KEY,title TEXT,username TEXT,owner_id INTEGER,added_at TEXT);
+        CREATE TABLE IF NOT EXISTS channel_admins(channel_id INTEGER,user_id INTEGER,added_at TEXT,PRIMARY KEY(channel_id,user_id));
         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT);
         CREATE TABLE IF NOT EXISTS auto_replies(id INTEGER PRIMARY KEY AUTOINCREMENT,owner_id INTEGER,keyword TEXT,reply TEXT);
         CREATE TABLE IF NOT EXISTS forward_rules(id INTEGER PRIMARY KEY AUTOINCREMENT,owner_id INTEGER,source_id INTEGER,destination_id INTEGER,enabled INTEGER DEFAULT 1);
@@ -105,7 +106,7 @@ async def notify_admins(context, text):
 def get_channels(uid):
     with db() as c:
         if is_admin(uid): return c.execute("SELECT * FROM channels ORDER BY title").fetchall()
-        return c.execute("SELECT * FROM channels WHERE owner_id=? ORDER BY title", (uid,)).fetchall()
+        return c.execute("SELECT DISTINCT ch.* FROM channels ch LEFT JOIN channel_admins ca ON ca.channel_id=ch.chat_id WHERE ch.owner_id=? OR ca.user_id=? ORDER BY ch.title", (uid, uid)).fetchall()
 
 def get_channel(cid):
     with db() as c:
@@ -113,7 +114,10 @@ def get_channel(cid):
 
 def can_use_channel(uid, cid):
     ch = get_channel(cid)
-    return bool(ch and (is_admin(uid) or ch["owner_id"] == uid))
+    if not ch: return False
+    if is_admin(uid) or ch["owner_id"] == uid: return True
+    with db() as c:
+        return c.execute("SELECT 1 FROM channel_admins WHERE channel_id=? AND user_id=?", (cid, uid)).fetchone() is not None
 
 def set_state(ctx, state, **data):
     ctx.user_data["state"], ctx.user_data["data"] = state, data
@@ -196,40 +200,44 @@ async def cancel(update, context):
     await update.effective_message.reply_text("চলমান কাজ বাতিল হয়েছে।", reply_markup=main_keyboard(update.effective_user.id))
 
 async def addchannel_command(update, context):
-    if not is_admin(update.effective_user.id):
-        await update.effective_message.reply_text("⛔ শুধু Admin Channel যুক্ত করতে পারবেন।"); return
     if update.effective_chat.type != "private":
         await update.effective_message.reply_text("Private Chat-এ /addchannel লিখুন।"); return
     set_state(context, "add_channel_forward")
-    await update.effective_message.reply_text("Channel-এ বটকে Admin করুন, তারপর একটি Channel Post Forward করুন।")
+    await update.effective_message.reply_text("আপনি যে Channel-এর Admin/Owner, সেটির একটি Post Forward করুন অথবা Public Channel-এর @username / t.me লিংক পাঠান।\\n\\nChannel-এ বটকেও Admin করতে হবে।")
 
 async def register_forwarded_channel(update, context):
     msg, user = update.effective_message, update.effective_user
     if not msg or not user or context.user_data.get("state") != "add_channel_forward": return
-    if not is_admin(user.id):
-        clear_state(context); await msg.reply_text("⛔ শুধু Admin Channel যুক্ত করতে পারবেন।"); return
     origin = getattr(msg, "forward_origin", None)
-    if not isinstance(origin, MessageOriginChannel):
-        await msg.reply_text("এটি Channel থেকে Forward করা Post নয়।"); return
-    channel = origin.chat
+    channel = origin.chat if isinstance(origin, MessageOriginChannel) else None
+    if channel is None:
+        await msg.reply_text("Channel-এর একটি Post Forward করুন অথবা Public Channel-এর @username / t.me লিংক পাঠান।")
+        return
     try:
+        requester = await context.bot.get_chat_member(channel.id, user.id)
+        if requester.status not in ("administrator", "creator"):
+            await msg.reply_text("⛔ আপনি এই Channel-এর Admin বা Owner নন। তাই Channel যুক্ত করা যাবে না।")
+            return
         me = await context.bot.get_me()
-        member = await context.bot.get_chat_member(channel.id, me.id)
-        if member.status not in ("administrator", "creator"):
-            await msg.reply_text("আগে বটকে Channel Admin করুন।"); return
-    except Exception:
-        await msg.reply_text("Channel যাচাই করা যায়নি। Bot Admin আছে কি না পরীক্ষা করুন।"); return
+        bot_member = await context.bot.get_chat_member(channel.id, me.id)
+        if bot_member.status not in ("administrator", "creator"):
+            await msg.reply_text("⚠️ আগে RAFIM CHANNEL MASTER PRO বটকে এই Channel-এর Admin করুন, তারপর আবার চেষ্টা করুন।")
+            return
+    except Exception as e:
+        log.info("Channel verification failed: %s", e)
+        await msg.reply_text("⛔ Channel যাচাই করা যায়নি। আপনি Admin কিনা এবং বটকে Admin করা হয়েছে কিনা পরীক্ষা করুন।")
+        return
     with db() as c:
         c.execute("""INSERT INTO channels(chat_id,title,username,owner_id,added_at) VALUES(?,?,?,?,?)
                      ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title,username=excluded.username""",
                   (channel.id, channel.title or "", channel.username or "", user.id, now_text()))
+        c.execute("INSERT OR IGNORE INTO channel_admins(channel_id,user_id,added_at) VALUES(?,?,?)",
+                  (channel.id, user.id, now_text()))
     clear_state(context); audit(user.id, "channel_added", str(channel.id))
     await msg.reply_text(f"✅ Channel যুক্ত হয়েছে: {channel.title or channel.id}", reply_markup=main_keyboard(user.id))
 
 async def choose_channel(update, context, purpose):
     uid = update.effective_user.id
-    if not is_admin(uid):
-        await update.effective_message.reply_text("⛔ এই ফিচার শুধু Admin ব্যবহার করতে পারবেন।"); return
     channels = get_channels(uid)
     if not channels:
         await update.effective_message.reply_text("কোনো Channel যুক্ত নেই। /addchannel ব্যবহার করুন।"); return
@@ -365,9 +373,9 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if new:
             await notify_admins(context, f"🎉 নতুন Participant\nGiveaway: #{gid}\nPrize: {g['prize']}\nName: {u.full_name}\nUsername: @{u.username or 'none'}\nUser ID: {u.id}\nTotal: {count}")
         return
-    # All remaining callback actions are management-only.
-    if not is_admin(uid):
-        await q.answer("শুধু Admin ব্যবহার করতে পারবেন।", show_alert=True); return
+    # Bot-wide administration remains restricted; channel actions check channel ownership.
+    if data.startswith(("admin:", "gresults", "gresult:", "gwin:")) and not is_admin(uid):
+        await q.answer("শুধু Bot Admin ব্যবহার করতে পারবেন।", show_alert=True); return
     if data == "admin:home":
         await q.edit_message_text("🛡 Admin Panel", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🎁 Giveaway Results", callback_data="gresults")]])); return
     if data == "gresults": await show_giveaway_results(q); return
@@ -546,9 +554,38 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "template_name","template_body","test_post_text","copy_post_target",
         "reply_add","reply_edit","add_admin","remove_admin","broadcast","translate_publish_channel"
     }
-    if state in protected_states and not is_admin(uid):
+    if state == "add_channel_forward":
+        import re
+        m = re.search(r"(?:https?://)?(?:www\.)?t\.me/([A-Za-z0-9_]{5,})", text)
+        candidate = ("@" + m.group(1)) if m else (text if text.startswith("@") else None)
+        if not candidate:
+            await msg.reply_text("Public Channel-এর @username / t.me লিংক দিন অথবা Channel-এর একটি Post Forward করুন.")
+            return
+        try:
+            ch = await context.bot.get_chat(candidate)
+            requester = await context.bot.get_chat_member(ch.id, uid)
+            if requester.status not in ("administrator", "creator"):
+                await msg.reply_text("⛔ আপনি এই Channel-এর Admin বা Owner নন। তাই Channel যুক্ত করা যাবে না.")
+                return
+            me = await context.bot.get_me()
+            bot_member = await context.bot.get_chat_member(ch.id, me.id)
+            if bot_member.status not in ("administrator", "creator"):
+                await msg.reply_text("⚠️ আগে বটকে এই Channel-এর Admin করুন, তারপর আবার চেষ্টা করুন.")
+                return
+            with db() as c:
+                c.execute("INSERT INTO channels(chat_id,title,username,owner_id,added_at) VALUES(?,?,?,?,?) ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title,username=excluded.username", (ch.id,ch.title or "",ch.username or "",uid,now_text()))
+                c.execute("INSERT OR IGNORE INTO channel_admins(channel_id,user_id,added_at) VALUES(?,?,?)", (ch.id,uid,now_text()))
+            clear_state(context); audit(uid,"channel_added",str(ch.id))
+            await msg.reply_text(f"✅ Channel যুক্ত হয়েছে: {ch.title or ch.id}",reply_markup=main_keyboard(uid))
+        except Exception as e:
+            log.info("Public channel add failed: %s", e)
+            await msg.reply_text("⛔ Channel যাচাই করা যায়নি। সঠিক Public @username দিন অথবা Channel Post Forward করুন.")
+        return
+
+    admin_only_states = {"add_admin", "remove_admin", "broadcast"}
+    if state in admin_only_states and not is_admin(uid):
         clear_state(context)
-        await msg.reply_text("⛔ Admin permission না থাকায় এই কাজটি বন্ধ করা হয়েছে।")
+        await msg.reply_text("⛔ এই কাজটি শুধু Bot Admin করতে পারবেন।")
         return
     if text in ("⬅️ Main Menu","🏠 Main Menu","/cancel"):
         clear_state(context); await msg.reply_text("Main Menu",reply_markup=main_keyboard(uid)); return
@@ -561,12 +598,10 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "🧪 Test Post":"test","📌 Bulk Pin":"bulkpin","⚙️ Channel Settings":"settings"
     }
     if text in management_buttons:
-        if not is_admin(uid): await msg.reply_text("⛔ শুধু Admin এই Management Tools ব্যবহার করতে পারবেন।"); return
         await choose_channel(update,context,management_buttons[text]); return
     if text=="🧰 More Tools":
         await msg.reply_text("🧰 More Tools\n⚙️ Channel Settings — Channel নির্বাচন করতে /channels ব্যবহার করুন\n🧪 Test Post — Channel Settings থেকে\n💬 Auto Reply Manager — নিচের Auto Reply মেনু"); return
     if text=="💬 Auto Reply":
-        if not is_admin(uid): await msg.reply_text("⛔ শুধু Admin ব্যবহার করতে পারবেন।"); return
         with db() as c: rows=c.execute("SELECT * FROM auto_replies ORDER BY id DESC LIMIT 30").fetchall()
         buttons=[[InlineKeyboardButton(f"{'🟢' if r['enabled'] else '⚪'} {r['keyword'][:22]}",
                  callback_data=f"ar:toggle:{r['id']}"),
@@ -605,7 +640,6 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         buttons=[[InlineKeyboardButton(f"🔁 Retry #{r['id']} • {r['channel_id']}",callback_data=f"fail:retry:{r['id']}")] for r in rows]
         await msg.reply_text("🔄 Failed Posts:",reply_markup=InlineKeyboardMarkup(buttons)); return
     if text=="📌 Bulk Pin":
-        if not is_admin(uid): await msg.reply_text("⛔ শুধু Admin।"); return
         await choose_channel(update,context,"bulkpin"); return
     if text=="🌐 Language Converter":
         await msg.reply_text("অনুবাদের দিক নির্বাচন করুন:",reply_markup=InlineKeyboardMarkup([
@@ -803,7 +837,6 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def designer_callback(update,context):
     q=update.callback_query; uid=q.from_user.id; data=q.data
-    if not is_admin(uid): await q.answer("Admin only",show_alert=True); return
     st= context.user_data.get("state")
     d=context.user_data.get("data",{})
     if data=="designer:cancel": clear_state(context); await q.edit_message_text("Designer বাতিল হয়েছে।"); return
@@ -835,8 +868,6 @@ async def misc_callback(update,context):
     q=update.callback_query; data=q.data or ""; uid=q.from_user.id
     if data.startswith("designer:") or data.startswith("ar:add:"):
         await designer_callback(update,context); return
-    if not is_admin(uid):
-        await q.answer("শুধু Admin ব্যবহার করতে পারবেন।",show_alert=True); return
     await q.answer()
     if data.startswith("chset:preview:"):
         cid=int(data.split(":")[2])
@@ -884,7 +915,6 @@ async def pickwinner(update,context):
 
 async def addreply(update,context):
     uid=update.effective_user.id
-    if not is_admin(uid): await update.effective_message.reply_text("শুধু Admin ব্যবহার করতে পারবেন।"); return
     if len(context.args)<2: await update.effective_message.reply_text("ব্যবহার: /addreply keyword উত্তর"); return
     with db() as c: c.execute("INSERT INTO auto_replies(owner_id,keyword,reply,enabled) VALUES(?,?,?,1)",(uid,context.args[0]," ".join(context.args[1:])))
     await update.effective_message.reply_text("✅ Auto Reply সংরক্ষিত হয়েছে।")
